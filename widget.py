@@ -1,11 +1,17 @@
 import webview
 import re
+import sys
 import threading
 import time
 import os
 import json
 
-APPDATA = os.path.join(os.environ["LOCALAPPDATA"], "ClaudeUsageWidget")
+if sys.platform == 'darwin':
+    APPDATA = os.path.expanduser("~/Library/Application Support/ClaudeUsageWidget")
+elif sys.platform == 'win32':
+    APPDATA = os.path.join(os.environ["LOCALAPPDATA"], "ClaudeUsageWidget")
+else:
+    APPDATA = os.path.expanduser("~/.local/share/ClaudeUsageWidget")
 os.makedirs(APPDATA, exist_ok=True)
 STATE_FILE = os.path.join(APPDATA, "state.json")
 
@@ -15,6 +21,10 @@ REFRESH_SECONDS = 600  # 10 minutes
 mascot_window = None
 scraper_window = None
 login_visible = False
+
+if sys.platform == 'win32':
+    import ctypes
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('ClaudeUsageWidget.Mascot')
 
 MASCOT_HTML = """<!doctype html>
 <html><head><style>
@@ -306,4 +316,9 @@ if __name__ == '__main__':
         width=1000, height=800, x=260, y=120
     )
     mascot_window.events.loaded += on_mascot_loaded
-    webview.start(storage_path=os.path.join(APPDATA, 'webview_data'), private_mode=False)
+    icon_name = 'icon.ico' if sys.platform == 'win32' else 'icon.png'
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), icon_name)
+    webview.start(
+        storage_path=os.path.join(APPDATA, 'webview_data'), private_mode=False,
+        icon=icon_path if os.path.exists(icon_path) else None
+    )
