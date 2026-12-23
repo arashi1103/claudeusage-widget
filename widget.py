@@ -5,6 +5,16 @@ import threading
 import time
 import os
 import json
+import socket
+
+# Single-instance guard: binding a fixed localhost port fails if a copy is
+# already running, preventing duplicate overlapping windows.
+_SINGLE_INSTANCE_PORT = 47564
+_single_instance_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    _single_instance_socket.bind(('127.0.0.1', _SINGLE_INSTANCE_PORT))
+except OSError:
+    sys.exit(0)
 
 if sys.platform == 'darwin':
     APPDATA = os.path.expanduser("~/Library/Application Support/ClaudeUsageWidget")
@@ -18,13 +28,22 @@ STATE_FILE = os.path.join(APPDATA, "state.json")
 USAGE_URL = "https://claude.ai/settings/usage"
 REFRESH_SECONDS = 600  # 10 minutes
 
+LOG_FILE = os.path.join(APPDATA, "widget.log")
+
+
+def log(msg):
+    try:
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 100_000:
+            os.replace(LOG_FILE, LOG_FILE + ".old")
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
+    except Exception:
+        pass
+
+
 mascot_window = None
 scraper_window = None
 login_visible = False
-
-if sys.platform == 'win32':
-    import ctypes
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('ClaudeUsageWidget.Mascot')
 
 MASCOT_HTML = """<!doctype html>
 <html><head><style>
@@ -222,9 +241,20 @@ def extract_usage(text):
     percents = re.findall(r'(\d{1,3})%\s*used', text)
     session_pct = percents[0] if len(percents) > 0 else None
     week_pct = percents[1] if len(percents) > 1 else None
-    reset_matches = re.findall(r'Resets[^\n]*', text)
-    session_reset = reset_matches[0] if len(reset_matches) > 0 else ''
-    week_reset = reset_matches[1] if len(reset_matches) > 1 else ''
+    # Split at the weekly section so each "Resets ..." line is attributed to
+    # the right column - at 0% there is no session reset line at all, which
+    # used to shift the weekly reset into the session slot.
+    split_at = text.find('All models')
+    if split_at == -1:
+        split_at = text.find('Weekly limits')
+    if split_at == -1:
+        session_part, week_part = text, ''
+    else:
+        session_part, week_part = text[:split_at], text[split_at:]
+    session_match = re.search(r'Resets[^\n]*', session_part)
+    week_match = re.search(r'Resets[^\n]*', week_part)
+    session_reset = session_match.group(0) if session_match else ''
+    week_reset = week_match.group(0) if week_match else ''
     return session_pct, week_pct, session_reset, week_reset
 
 
@@ -261,35 +291,107 @@ def wait_for_usage_text(timeout, poll=2):
     return None
 
 
+def ensure_scraper_not_minimized():
+    """Windows suspends a minimized WebView2 window (page loads but can't be
+    read). Something outside our control occasionally minimizes the hidden
+    scraper window, so un-minimize it before every scrape attempt."""
+    if sys.platform != 'win32' or login_visible:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        pid = os.getpid()
+        found = []
+
+        # FindWindow-by-title proved unreliable here (returned 0 for windows
+        # that exist), so walk this process's own top-level windows instead.
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def visit(hwnd, _lparam):
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid:
+                buf = ctypes.create_unicode_buffer(64)
+                user32.GetWindowTextW(hwnd, buf, 64)
+                if buf.value == 'Claude Login':
+                    found.append(hwnd)
+            return True
+
+        user32.EnumWindows(visit, 0)
+        for hwnd in found:
+            if user32.IsIconic(hwnd):
+                log(f"scraper window was minimized (hwnd={hwnd}); restoring")
+                user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+                user32.ShowWindow(hwnd, 0)   # SW_HIDE
+    except Exception as e:
+        log(f"ensure_scraper_not_minimized failed: {e!r}")
+
+
+def page_is_broken():
+    """True when the scraper page is blank or a browser error page (e.g. the
+    network was still down right after the PC woke from sleep) - as opposed
+    to a real login page the user might be mid-way through."""
+    try:
+        text = (scraper_window.evaluate_js('document.body.innerText') or '').strip().lower()
+    except Exception:
+        return True
+    if len(text) < 30:
+        return True
+    return any(m in text for m in ("can't reach", "can’t reach", 'err_', 'no internet', 'took too long'))
+
+
 def scrape_once():
     global login_visible
     try:
-        scraper_window.load_url(USAGE_URL)
-        text = wait_for_usage_text(timeout=8)
+        text = None
+        for attempt in range(3):
+            ensure_scraper_not_minimized()
+            scraper_window.load_url(USAGE_URL)
+            text = wait_for_usage_text(timeout=8)
+            if text is not None or not page_is_broken():
+                break
+            time.sleep(10)  # offline / still waking up - retry quietly before nagging
+        if text is None and page_is_broken():
+            try:
+                snippet = (scraper_window.evaluate_js('document.body.innerText') or '')[:120].replace('\n', ' ')
+            except Exception as e:
+                snippet = f'evaluate_js failed: {e!r}'
+            log(f"no connection, retrying (page text: {snippet!r})")
+            push_update(None, None, '', '', 'No connection, retrying')
+            return False
         if text is None:
-            # Likely not logged in (or session expired) - show the window
-            # so the user can log in, then keep watching without reloading
-            # (a reload would blow away whatever login step they're mid-way through).
+            # Not logged in (or session expired) - show the window so the
+            # user can log in, then keep watching. Never reload a real login
+            # page (it would blow away the step they're mid-way through), but
+            # do reload if the page dies underneath us (e.g. connection drop).
             push_update(None, None, '', '', 'Please log in in the window that opened')
             scraper_window.show()
             login_visible = True
-            text = wait_for_usage_text(timeout=180, poll=3)
+            deadline = time.time() + 1800
+            while text is None and time.time() < deadline:
+                text = wait_for_usage_text(timeout=30, poll=3)
+                if text is None and page_is_broken():
+                    scraper_window.load_url(USAGE_URL)
             if text is not None:
                 scraper_window.hide()
                 login_visible = False
         if text is not None:
             session_pct, week_pct, session_reset, week_reset = extract_usage(text)
             push_update(session_pct, week_pct, session_reset, week_reset, '')
+            return True
         else:
             push_update(None, None, '', '', 'Still not logged in, click the person icon')
-    except Exception:
+            return False
+    except Exception as e:
+        log(f"scrape_once crashed: {e!r}")
         push_update(None, None, '', '', 'Refresh failed, retrying')
+        return False
 
 
 def scrape_loop():
     while True:
-        scrape_once()
-        time.sleep(REFRESH_SECONDS)
+        success = scrape_once()
+        time.sleep(REFRESH_SECONDS if success else 15)
 
 
 def on_mascot_loaded():
@@ -312,10 +414,53 @@ if __name__ == '__main__':
         easy_drag=False, js_api=api, background_color='#DFF6F4'
     )
     scraper_window = webview.create_window(
-        'Claude Login', USAGE_URL, hidden=True,
+        'Claude Login', USAGE_URL, hidden=True, on_top=True,
         width=1000, height=800, x=260, y=120
     )
     mascot_window.events.loaded += on_mascot_loaded
+
+    def guard_scraper_close():
+        # Clicking X on the login window would destroy it and permanently
+        # kill the scraper (leaving the widget stuck on "Please log in" with
+        # nothing to log in to), so hide it instead. This must ONLY apply to
+        # a user click: refusing to close during Windows shutdown/logoff made
+        # pythonw.exe veto the shutdown, which left the widget alive but
+        # blank (WebView2 already killed) after the user cancelled it.
+        if sys.platform != 'win32' or getattr(guard_scraper_close, 'done', False):
+            return
+        guard_scraper_close.done = True
+        try:
+            from System.Windows.Forms import CloseReason, FormWindowState
+        except Exception:
+            return
+        for _ in range(100):
+            form = getattr(scraper_window, 'native', None)
+            if form is not None:
+                break
+            time.sleep(0.1)
+        else:
+            return
+
+        def on_form_closing(sender, args):
+            global login_visible
+            if args.CloseReason == CloseReason.UserClosing:
+                args.Cancel = True
+                login_visible = False
+                scraper_window.hide()
+        form.FormClosing += on_form_closing
+
+        def on_form_resize(sender, args):
+            # A minimized WebView2 window is suspended by Windows: the page
+            # stays loaded but can't be read, so every scrape looked like
+            # "no connection" for hours. Minimizing = hide instead.
+            global login_visible
+            if form.WindowState == FormWindowState.Minimized:
+                form.WindowState = FormWindowState.Normal
+                login_visible = False
+                scraper_window.hide()
+        form.Resize += on_form_resize
+    scraper_window.events.loaded += lambda: threading.Thread(target=guard_scraper_close, daemon=True).start()
+
     icon_name = 'icon.ico' if sys.platform == 'win32' else 'icon.png'
     icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), icon_name)
     webview.start(
